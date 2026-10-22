@@ -1,5 +1,6 @@
 const http = require("http");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { WebSocketServer } = require("ws");
 const pty = require("node-pty");
@@ -9,8 +10,17 @@ function getArg(name) {
   const i = args.indexOf(name);
   return i !== -1 ? args[i + 1] : null;
 }
+
+// The login shell of the user running the server, as recorded in passwd.
+function passwdShell() {
+  try {
+    return os.userInfo().shell || null;
+  } catch {
+    return null;
+  }
+}
 const PORT = parseInt(getArg("--port") || process.env.PORT || "7654", 10);
-const SHELL = getArg("--shell") || process.env.SHELL || "/bin/bash";
+const SHELL = getArg("--shell") || process.env.SHELL || passwdShell() || "/bin/bash";
 const TIMEOUT_MS = parseInt(getArg("--timeout") || "1800000", 10);
 
 const MIME = {
@@ -80,6 +90,124 @@ function hexToRgb16(hex) {
 const BEL = "\x07";
 const ST = "\x1b\\";
 
+// Replies to terminal capability queries. Shells such as fish probe the
+// terminal on startup and block for ~10s when nothing answers.
+const DA1_REPLY = "\x1b[?1;2c";           // primary device attributes: VT100
+const KITTY_REPLY = "\x1b[?0u";            // kitty keyboard protocol: no features
+const XTVERSION_REPLY = "\x1bP>|miniwerm\x1b\\";
+const XTGETTCAP_REPLY = "\x1bP0+\x1b\\";   // capability not recognized
+
+function isCsiFinal(ch) {
+  return ch >= "@" && ch <= "~";
+}
+
+// Splits terminal output into the text the client should render and the
+// answers the server has to send back to the PTY. `rest` holds a trailing
+// incomplete sequence that has to wait for more data.
+function filterTerminalOutput(buf, getBgColor) {
+  let text = "";
+  let reply = "";
+  let i = 0;
+  let rest = "";
+
+  while (i < buf.length) {
+    const esc = buf.indexOf("\x1b", i);
+    if (esc === -1) {
+      text += buf.slice(i);
+      break;
+    }
+    if (esc > i) {
+      text += buf.slice(i, esc);
+      i = esc;
+    }
+
+    const kind = buf[i + 1];
+    if (kind === undefined) {
+      // Lone ESC at the end of the buffer, wait for the rest.
+      rest = buf.slice(i);
+      break;
+    }
+
+    if (kind === "]") {
+      // OSC ... BEL | ST
+      let end = buf.indexOf(BEL, i + 2);
+      let term = BEL;
+      if (end === -1) {
+        const stEnd = buf.indexOf(ST, i + 2);
+        if (stEnd === -1) {
+          rest = buf.slice(i);
+          break;
+        }
+        end = stEnd;
+        term = ST;
+      }
+      const seq = buf.slice(i + 2, end);
+      const semi = seq.indexOf(";");
+      if (semi !== -1) {
+        const code = seq.slice(0, semi);
+        const param = seq.slice(semi + 1);
+        if ((code === "10" || code === "11") && param === "?") {
+          reply += `\x1b]${code};${hexToRgb16(getBgColor())}${term}`;
+        } else {
+          text += buf.slice(i, end + term.length);
+        }
+      } else {
+        text += buf.slice(i, end + term.length);
+      }
+      i = end + term.length;
+      continue;
+    }
+
+    if (kind === "P") {
+      // DCS ... ST
+      const end = buf.indexOf(ST, i + 2);
+      if (end === -1) {
+        rest = buf.slice(i);
+        break;
+      }
+      const seq = buf.slice(i + 2, end);
+      if (seq.startsWith("+q")) {
+        reply += XTGETTCAP_REPLY;
+      } else if (seq.startsWith(">")) {
+        // Reply to our own XTVERSION query, nothing to render.
+      } else {
+        text += buf.slice(i, end + ST.length);
+      }
+      i = end + ST.length;
+      continue;
+    }
+
+    if (kind === "[") {
+      // CSI params intermediates final
+      let j = i + 2;
+      while (j < buf.length && !isCsiFinal(buf[j])) j++;
+      if (j >= buf.length) {
+        rest = buf.slice(i);
+        break;
+      }
+      const params = buf.slice(i + 2, j);
+      const final = buf[j];
+      if (final === "c" && (params === "" || params === "0")) {
+        reply += DA1_REPLY;
+      } else if (final === "u" && params === "?") {
+        reply += KITTY_REPLY;
+      } else if (final === "q" && params.startsWith(">")) {
+        reply += XTVERSION_REPLY;
+      } else {
+        text += buf.slice(i, j + 1);
+      }
+      i = j + 1;
+      continue;
+    }
+
+    // ESC followed by anything else, pass through.
+    text += buf.slice(i, i + 2);
+    i += 2;
+  }
+
+  return { text, reply, rest };
+}
+
 const wss = new WebSocketServer({ server });
 
 wss.on("connection", (ws, req) => {
@@ -137,7 +265,7 @@ wss.on("connection", (ws, req) => {
         session = { pty: ptyProcess, timeout: null, cols, rows, ws, bgColor: msg.bg || "#1e1e2e" };
         sessions.set(sessionId, session);
 
-        let oscBuf = "";
+        let pending = "";
         let outBuf = "";
         let outTimer = null;
 
@@ -152,45 +280,14 @@ wss.on("connection", (ws, req) => {
           const s = sessions.get(sessionId);
           if (!s) return;
 
-          oscBuf += data;
-          const parts = [];
-          let last = 0;
+          pending += data;
+          const { text, reply, rest } = filterTerminalOutput(pending, () => s.bgColor);
+          pending = rest;
 
-          for (let i = 0; i < oscBuf.length; i++) {
-            if (oscBuf[i] === "\x1b" && oscBuf[i + 1] === "]") {
-              if (i > last) parts.push(oscBuf.slice(last, i));
-              let end = oscBuf.indexOf(BEL, i + 2);
-              let term = BEL;
-              if (end === -1) {
-                const stEnd = oscBuf.indexOf(ST, i + 2);
-                if (stEnd !== -1) { end = stEnd; term = ST; }
-              }
-              if (end === -1) { parts.push(oscBuf.slice(i)); last = oscBuf.length; break; }
-              const seq = oscBuf.slice(i + 2, end);
-              const semi = seq.indexOf(";");
-              if (semi !== -1) {
-                const code = seq.slice(0, semi);
-                const param = seq.slice(semi + 1);
-                if ((code === "10" || code === "11") && param === "?") {
-                  const rgb = hexToRgb16(s.bgColor);
-                  s.pty.write(`\x1b]${code};${rgb}${term}`);
-                } else {
-                  parts.push(oscBuf.slice(i, end + term.length));
-                }
-              } else {
-                parts.push(oscBuf.slice(i, end + term.length));
-              }
-              last = end + term.length;
-              i = last - 1;
-            }
-          }
-          if (last < oscBuf.length) parts.push(oscBuf.slice(last));
-          oscBuf = "";
+          if (reply) s.pty.write(reply);
+          if (!text) return;
 
-          const filtered = parts.join("");
-          if (!filtered) return;
-
-          outBuf += filtered;
+          outBuf += text;
           if (!outTimer) {
             outTimer = setTimeout(flushOutput, 5);
           }

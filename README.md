@@ -40,5 +40,8 @@ Each browser gets a unique ID in `localStorage`. On disconnect the server keeps 
 | Flag | Env | Default | Example |
 |------|-----|---------|---------|
 | `--port` | `PORT` | `7654` | `pnpm start -- --port 8080` |
-| `--shell` | `SHELL` | `/bin/bash` | `pnpm start -- --shell /bin/zsh` |
+| `--shell` | `SHELL` | user's login shell (`/bin/bash` fallback) | `pnpm start -- --shell /bin/zsh` |
 | `--timeout` | — | `1800000` (30m) | `pnpm start -- --timeout 600000` |
+
+The shell is resolved as `--shell` → `$SHELL` → the login shell of the user
+running the server (from `passwd`) → `/bin/bash`.

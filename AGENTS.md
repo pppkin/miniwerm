@@ -33,6 +33,8 @@ Mixed binary + JSON; easy to break if you change one side only:
 - **Localhost-only**: server binds `127.0.0.1` and rejects WS connections from non-loopback IPs. Don't "fix" this to listen on `0.0.0.0`.
 - **Session resume**: client ID lives in `localStorage`; PTY survives disconnect and is reattached on reconnect. Idle sessions are killed after `--timeout` (default 30 min).
 - **OSC 10/11 interception**: server answers terminal color queries with the theme background so apps match the theme. Client sends `bg` on connect/`bg` messages.
+- **Terminal capability queries**: `filterTerminalOutput()` answers DA1 (`CSI c`), XTGETTCAP (`DCS +q`), XTVERSION (`CSI > q`) and kitty keyboard (`CSI ? u`) probes, and strips them from the stream. Shells like fish block ~10s at startup if these go unanswered.
+- **Shell resolution**: `--shell` → `$SHELL` → `os.userInfo().shell` (passwd) → `/bin/bash`.
 - Path traversal on static files is guarded by a `startsWith(PUBLIC_DIR)` check — keep it if you touch the HTTP handler.
 
 ## Style
